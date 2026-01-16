@@ -1,0 +1,138 @@
+#!/bin/sh
+
+# Validate patches (and/or patch series) before sending via git-send-email.
+#
+# This hook is designed to be used with:
+#   git config core.hooksPath githooks
+#
+# It performs a few fast, opinionated checks:
+# - Reject CRLF (Windows) line endings
+# - Reject trailing whitespace in added lines
+# - Require basic mbox headers (From/Subject)
+# - Require Signed-off-by
+# - Ensure the series leaves a clean worktree state
+#
+# It also ensures each patch applies cleanly (via "git am -3") on top of a
+# configurable upstream ref in an isolated worktree.
+#
+# Config:
+#   sendemail.validateRemote (default: origin)
+#   sendemail.validateRemoteRef (default: HEAD)
+
+die () {
+	printf '%s\n' "sendemail-validate: error: $*" >&2
+	return 1
+}
+
+has_crlf () {
+	# Portable CRLF detection
+	cr=$(printf '\r')
+	grep -q "$cr" "$1"
+}
+
+require_mbox_headers () {
+	file="$1"
+
+	# "git format-patch" starts with an mbox "From " line; accept anything that
+	# looks like mbox to keep the hook lightweight.
+	grep -q "^From " "$file" || die "$file: missing mbox 'From ' header"
+	grep -q "^Subject: " "$file" || die "$file: missing 'Subject:' header"
+}
+
+require_signed_off_by () {
+	file="$1"
+	grep -q "^Signed-off-by: " "$file" || die "$file: missing Signed-off-by"
+}
+
+reject_crlf () {
+	file="$1"
+	has_crlf "$file" && die "$file: contains CRLF line endings"
+	return 0
+}
+
+reject_trailing_whitespace_in_added_lines () {
+	file="$1"
+	# Only examine added lines; ignore file headers (e.g. +++, ++++).
+	# Match trailing space or tab.
+	if grep -n -E '^\+[^+].*[[:blank:]]+$' "$file" >/dev/null
+	then
+		# Print up to a few offending lines for quick diagnosis.
+		echo "sendemail-validate: error: $file: trailing whitespace in added lines:" >&2
+		grep -n -E '^\+[^+].*[[:blank:]]+$' "$file" | head -n 10 >&2
+		return 1
+	fi
+	return 0
+}
+
+validate_cover_letter () {
+	file="$1"
+
+	reject_crlf "$file" || return 1
+	require_mbox_headers "$file" || return 1
+
+	# Keep it simple: cover letters should not contain diffs.
+	if grep -q "^diff --git " "$file"
+	then
+		die "$file: expected cover letter (found diff)"
+	fi
+
+	return 0
+}
+
+validate_patch () {
+	file="$1"
+
+	reject_crlf "$file" || return 1
+	require_mbox_headers "$file" || return 1
+	require_signed_off_by "$file" || return 1
+	reject_trailing_whitespace_in_added_lines "$file" || return 1
+
+	# Ensure the patch applies without conflicts.
+	git am -3 "$file" || return 1
+
+	return 0
+}
+
+validate_series () {
+	# The series should leave no uncommitted changes behind.
+	if test -n "$(git status --porcelain)"
+	then
+		git status --porcelain >&2
+		die "series left a dirty worktree"
+	fi
+	return 0
+}
+
+# main -------------------------------------------------------------------------
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = 1
+then
+	remote=$(git config --default origin --get sendemail.validateRemote) &&
+	ref=$(git config --default HEAD --get sendemail.validateRemoteRef) &&
+	worktree=$(mktemp --tmpdir -d sendemail-validate.XXXXXXX) &&
+	git worktree add -fd --checkout "$worktree" "refs/remotes/$remote/$ref" &&
+	git config --replace-all sendemail.validateWorktree "$worktree"
+else
+	worktree=$(git config --get sendemail.validateWorktree)
+fi || {
+	echo "sendemail-validate: error: failed to prepare worktree" >&2
+	exit 1
+}
+
+unset GIT_DIR GIT_WORK_TREE
+cd "$worktree" || exit 1
+
+if grep -q "^diff --git " "$1"
+then
+	validate_patch "$1" || exit 1
+else
+	validate_cover_letter "$1" || exit 1
+fi
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = "$GIT_SENDEMAIL_FILE_TOTAL"
+then
+	git config --unset-all sendemail.validateWorktree &&
+	trap 'git worktree remove -ff "$worktree"' EXIT &&
+	validate_series || exit 1
+fi
+
